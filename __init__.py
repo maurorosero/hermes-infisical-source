@@ -92,6 +92,26 @@ def _managed_env() -> dict[str, str]:
         return {}
 
 
+def _managed_cfg() -> dict:
+    """El bloque ``secrets.infisical`` del ``config.yaml`` del scope gestionado
+    (``/etc/hermes/config.yaml``), o ``{}`` si no hay.
+
+    El loader de dotenv lee el ``config.yaml`` **crudo del perfil** (sin el overlay
+    administrado), así que el alcance —project/env/path, y opcionalmente api_url y los
+    nombres de las variables de identidad— que vive en ``/etc/hermes/config.yaml`` se
+    lee acá directo, igual que el ``.env`` gestionado. Así el scope puede vivir en el
+    config y la identidad/dominio en el ``.env`` sin replicarse en cada perfil.
+    """
+    try:
+        from hermes_cli.managed_scope import load_managed_config
+
+        cfg = load_managed_config() or {}
+        inf = (cfg.get("secrets") or {}).get("infisical")
+        return dict(inf) if isinstance(inf, dict) else {}
+    except Exception:  # noqa: BLE001 - fail-open, igual que el propio loader
+        return {}
+
+
 # How long to wait for a single `infisical export` call.
 _EXPORT_TIMEOUT = 30
 
@@ -141,6 +161,20 @@ def _auth_fingerprint(client_id: str, client_secret: str) -> str:
 # ---------------------------------------------------------------------------
 
 
+# Variable de entorno que la CLI de Infisical usa para saber contra qué backend
+# hablar. Es la misma que lee este plugin, para que un cambio de dominio se haga
+# en un solo lugar (el entorno) y no editando código.
+_API_URL_ENV = "INFISICAL_API_URL"
+
+
+def _api_base(url: str) -> str:
+    """Normaliza un dominio de Infisical a la base, sin el sufijo ``/api``."""
+    base = str(url or "").strip().rstrip("/")
+    if base.endswith("/api"):
+        base = base[: -len("/api")].rstrip("/")
+    return base
+
+
 def _universal_auth_login(
     client_id: str,
     client_secret: str,
@@ -152,7 +186,7 @@ def _universal_auth_login(
     Raises RuntimeError on any failure (network, bad credentials, malformed
     response). The token is returned as a string.
     """
-    url = f"{api_url.rstrip('/')}/api/v1/auth/universal-auth/login"
+    url = f"{_api_base(api_url)}/api/v1/auth/universal-auth/login"
     body = json.dumps({"clientId": client_id, "clientSecret": client_secret}).encode(
         "utf-8"
     )
@@ -235,6 +269,10 @@ def _export_folder(
         if val is not None:
             child_env[key] = val
     child_env["NO_COLOR"] = "1"
+    # La CLI habla con app.infisical.com salvo que se le diga el dominio por
+    # entorno. Se propaga el que resolvió el plugin para que login y export
+    # apunten al mismo backend, sea self-hosted o no.
+    child_env[_API_URL_ENV] = f"{_api_base(api_url)}/api"
 
     try:
         proc = run_secret_cli(
@@ -379,6 +417,16 @@ class InfisicalSource(SecretSource):
     token_env_key = "client_secret_env"
     default_token_env = _DEFAULT_CLIENT_SECRET_ENV
 
+    def is_enabled(self, cfg: dict) -> bool:
+        # Un perfil puede quedar en `secrets.infisical: {}` tras una migración de
+        # config de `hermes update`: `enabled` es una clave administrada y la
+        # migración no la guarda en el perfil. Si el scope gestionado
+        # (/etc/hermes/config.yaml) lo habilita, la fuente igual debe correr;
+        # sin esto el arranque queda sin secretos (ni clave de modelo).
+        if super().is_enabled(cfg):
+            return True
+        return bool(_managed_cfg().get("enabled"))
+
     def override_existing(self, cfg: dict) -> bool:
         # Default True: a central vault is the rotation authority, so its
         # values should win over stale .env lines (same rationale as
@@ -450,8 +498,11 @@ class InfisicalSource(SecretSource):
                     return value
             return ""
 
-        project_id = str(cfg.get("project_id") or "").strip() or _scoped(
-            _SCOPE_PROJECT_ID_ENV
+        scoped_cfg = _managed_cfg()
+        project_id = (
+            str(cfg.get("project_id") or "").strip()
+            or _scoped(_SCOPE_PROJECT_ID_ENV)
+            or str(scoped_cfg.get("project_id") or "").strip()
         )
         if not project_id:
             result.error = (
@@ -462,16 +513,40 @@ class InfisicalSource(SecretSource):
             result.error_kind = ErrorKind.NOT_CONFIGURED
             return result
 
-        env = str(cfg.get("env") or "").strip() or _scoped(_SCOPE_ENV_ENV) or "prod"
-        path = str(cfg.get("path") or "").strip() or _scoped(_SCOPE_PATH_ENV) or "/"
-        api_url = str(cfg.get("api_url") or _DEFAULT_API_URL).strip()
+        env = (
+            str(cfg.get("env") or "").strip()
+            or _scoped(_SCOPE_ENV_ENV)
+            or str(scoped_cfg.get("env") or "").strip()
+            or "prod"
+        )
+        path = (
+            str(cfg.get("path") or "").strip()
+            or _scoped(_SCOPE_PATH_ENV)
+            or str(scoped_cfg.get("path") or "").strip()
+            or "/"
+        )
 
-        client_id_env = str(cfg.get("client_id_env") or _DEFAULT_CLIENT_ID_ENV)
-        client_secret_env = str(
-            cfg.get("client_secret_env") or _DEFAULT_CLIENT_SECRET_ENV
+        client_id_env = (
+            str(cfg.get("client_id_env") or "").strip()
+            or str(scoped_cfg.get("client_id_env") or "").strip()
+            or _DEFAULT_CLIENT_ID_ENV
+        )
+        client_secret_env = (
+            str(cfg.get("client_secret_env") or "").strip()
+            or str(scoped_cfg.get("client_secret_env") or "").strip()
+            or _DEFAULT_CLIENT_SECRET_ENV
         )
 
         source_env = get_source_environment()
+        # El dominio sale del entorno si está definido (la misma variable que lee
+        # la CLI) y, si no, de la configuración: un solo lugar para cambiarlo.
+        api_url = _api_base(
+            source_env.get(_API_URL_ENV)
+            or _scoped(_API_URL_ENV)
+            or str(scoped_cfg.get("api_url") or "").strip()
+            or cfg.get("api_url")
+            or _DEFAULT_API_URL
+        )
         client_id = source_env.get(client_id_env, "").strip()
         client_secret = source_env.get(client_secret_env, "").strip()
 
