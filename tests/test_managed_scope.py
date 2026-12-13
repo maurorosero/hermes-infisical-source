@@ -90,6 +90,8 @@ def test_fetch_no_toca_el_scope_si_config_y_entorno_ya_resuelven(
     """Si la config trae el proyecto y el entorno el bootstrap, el scope no se consulta."""
     monkeypatch.setenv("INFISICAL_CLIENT_ID", "del-entorno")
     monkeypatch.setenv("INFISICAL_CLIENT_SECRET", "secreto-del-entorno")
+    # El dominio tambien resuelve desde el entorno: asi "todo resuelto" no toca el scope.
+    monkeypatch.setenv("INFISICAL_API_URL", "https://infisical.example/api")
     plugin = _cargar_plugin()
 
     llamados = []
