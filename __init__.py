@@ -417,6 +417,16 @@ class InfisicalSource(SecretSource):
     token_env_key = "client_secret_env"
     default_token_env = _DEFAULT_CLIENT_SECRET_ENV
 
+    def is_enabled(self, cfg: dict) -> bool:
+        # Un perfil puede quedar en `secrets.infisical: {}` tras una migración de
+        # config de `hermes update`: `enabled` es una clave administrada y la
+        # migración no la guarda en el perfil. Si el scope gestionado
+        # (/etc/hermes/config.yaml) lo habilita, la fuente igual debe correr;
+        # sin esto el arranque queda sin secretos (ni clave de modelo).
+        if super().is_enabled(cfg):
+            return True
+        return bool(_managed_cfg().get("enabled"))
+
     def override_existing(self, cfg: dict) -> bool:
         # Default True: a central vault is the rotation authority, so its
         # values should win over stale .env lines (same rationale as
